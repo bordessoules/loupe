@@ -4,7 +4,7 @@
     "1774": {"own_tags": ["18953"], "what": "batterie KYUER pour MSI, étiquette inclinée ~65°",
              "must": ["BTY-M491", "11.4V", "52.4Wh", "4600mAh", "13.05V", "3ICP6/71/74", "KYUER"],
              "must_not": ["3IC367174", "11.1V", "12.60V", "BY-M491"],
-             "owner_checked": {"2026-11-14": "modèle BTY-M491 confirmé sur l'objet (Qwen3.6 lisait BY-M491 sur l'étiquette de la batterie)"}},
+             "owner_checked": {"2026-11-14": "modèle BTY-M491 confirmé sur l'objet (Qwen3.6 lisait BY-M491 sur l'étiquette de la batterie) ; 13.05V = tension limite de charge (充电限制电压) confirmée ; la ligne 电压/電壓 porte 11.4V comme le carton (Qwen3.6 y lisait 11.1V, valeur courante d'un pack 3 cellules)"}},
     "1754": {"own_tags": ["18929"], "what": "boîte ASUS RTX 5060 Ti, petite étiquette sur la tranche",
              "must": ["DUAL-RTX5060TI-O16G", "T6YVYZ02X464GCW", "ASUS"],
              "must_not": ["DUAL-RTX5060TI-016G"]},

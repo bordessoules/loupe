@@ -16,7 +16,7 @@ from PIL import Image
 from . import consensus, prompts
 from .codes import decode_codes, is_own_tag
 from .config import Config
-from .imaging import annotate, crop_region, fit, prepare_crop, to_data_url
+from .imaging import annotate, crop_region, fit, prepare_crop, text_skew, to_data_url
 from .llm import LLM, LLMError, LLMResponseError
 from .regions import Region, merge_regions, parse_regions, tile_boxes
 from .research import gather
@@ -76,12 +76,17 @@ def read_region(llm: LLM, cfg: Config, crop: Image.Image, region: Region, object
     return finding if isinstance(finding, dict) else {"error": "réponse inattendue", "raw": finding}
 
 
-def _make_crop(image: Image.Image, region: Region, cfg: Config, padding: float, min_side: int) -> Image.Image:
+def _make_crop(image: Image.Image, region: Region, cfg: Config, padding: float,
+               min_side: int) -> tuple[Image.Image, float]:
+    """Recadrage prêt à lire, et l'inclinaison mesurée qui a été corrigée (degrés, 0 si aucune)."""
     crop = crop_region(image, region.box, padding)
-    if region.rotation % 360:
-        # texte de travers sur la photo : le modèle le lit bien mieux à l'endroit
-        crop = crop.rotate(region.rotation, expand=True, fillcolor="white")
-    return prepare_crop(crop, min_side, cfg.crop_max_side, cfg.enhance and region.is_text)
+    # texte oblique : mesuré sur l'image et ramené sur l'axe le plus proche (le modèle lit mal un
+    # texte penché) ; le quart de tour indiqué par le modèle (region.rotation) s'y ajoute
+    skew = text_skew(crop) if cfg.deskew and region.is_text else 0.0
+    angle = region.rotation + skew
+    if angle % 360:
+        crop = crop.rotate(angle, expand=True, fillcolor="white", resample=Image.Resampling.BICUBIC)
+    return prepare_crop(crop, min_side, cfg.crop_max_side, cfg.enhance and region.is_text), skew
 
 
 def collect_doubts(report_photos: list[dict]) -> list[dict]:
@@ -342,9 +347,11 @@ def analyze(photos: list[Photo], cfg: Config, llm: LLM, search=None, context: st
             }
             for region in regions:
                 # le recadrage part de l'original, pas de la vue d'ensemble réduite
-                crop = _make_crop(photo.image, region, cfg, cfg.padding, cfg.crop_min_side)
+                crop, skew = _make_crop(photo.image, region, cfg, cfg.padding, cfg.crop_min_side)
                 item = {"id": region.id, "label": region.label, "kind": region.kind,
                         "box": [round(v, 4) for v in region.box], "rotation": region.rotation}
+                if skew:
+                    item["deskew"] = skew
                 if out_dir:
                     item["crop_file"] = f"crops/{region.id}-{_slug(region.label)}.jpg"
                     crop.save(out_dir / item["crop_file"], quality=92)
@@ -353,7 +360,7 @@ def analyze(photos: list[Photo], cfg: Config, llm: LLM, search=None, context: st
                 if cfg.double_read and region.is_text:
                     # 2e lecture indépendante : marge réduite de moitié et agrandissement différent,
                     # donc une autre grille de pixels — une erreur de caractère se reproduit rarement
-                    crop2 = _make_crop(photo.image, region, cfg, cfg.padding / 2, round(cfg.crop_min_side * 1.5))
+                    crop2, _ = _make_crop(photo.image, region, cfg, cfg.padding / 2, round(cfg.crop_min_side * 1.5))
                     second_jobs.append((item, region, crop2, guess))
             if out_dir:
                 annotate(overviews[i], regions, cfg.padding).save(out_dir / "annotated" / f"photo{i + 1}.jpg", quality=88)

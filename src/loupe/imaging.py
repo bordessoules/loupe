@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import io
+import math
 from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps
@@ -80,6 +81,45 @@ def _shift_inside(lo: float, hi: float, limit: float) -> tuple[float, float]:
 def crop_region(original: Image.Image, box: Box, padding: float) -> Image.Image:
     """Recadre la zone dans l'original pleine résolution (pas dans la vue d'ensemble réduite)."""
     return original.crop(padded_pixel_box(original.size, box, padding))
+
+
+_SOBEL_X = (-1, 0, 1, -2, 0, 2, -1, 0, 1)
+_SOBEL_Y = (-1, -2, -1, 0, 0, 0, 1, 2, 1)
+SKEW_MIN_ANGLE = 8.0       # en dessous, le modèle lit sans peine : on ne touche pas l'image
+SKEW_MIN_COHERENCE = 0.15  # en dessous, pas d'orientation dominante (photo sans texte net, bruit)
+
+
+def text_skew(img: Image.Image, side: int = 400) -> float:
+    """Angle (degrés, anti-horaire, pour Image.rotate) qui ramène un texte penché sur l'axe le plus proche.
+
+    Un modèle vision lit bien un texte droit, couché ou à l'envers, mais se trompe sur un texte
+    oblique (11.1V au lieu de 11.4V sur une étiquette penchée à 65°). Les traits des lettres et les
+    bords d'étiquette sont surtout parallèles et perpendiculaires aux lignes : la moyenne des
+    orientations du gradient, modulo 90° (angle quadruplé), donne l'inclinaison du texte. On ne
+    corrige que ce résidu (±45° au plus) ; savoir dans quel sens se lit le texte n'est pas utile.
+    Renvoie 0.0 si l'inclinaison est faible ou mal définie.
+    """
+    gray = fit(img.convert("L"), side)
+    if min(gray.size) < 8:
+        return 0.0
+    inner = (1, 1, gray.width - 1, gray.height - 1)  # Kernel recopie la bordure d'1 px sans la filtrer
+    gx = gray.filter(ImageFilter.Kernel((3, 3), _SOBEL_X, scale=8, offset=128)).crop(inner).tobytes()
+    gy = gray.filter(ImageFilter.Kernel((3, 3), _SOBEL_Y, scale=8, offset=128)).crop(inner).tobytes()
+    c = s = total = 0.0
+    for x, y in zip(gx, gy):
+        dx, dy = x - 128, y - 128
+        m2 = dx * dx + dy * dy
+        if m2 < 64:  # pixels sans contour net
+            continue
+        m = math.sqrt(m2)
+        a4 = 4 * math.atan2(dy, dx)  # un trait et son perpendiculaire donnent le même angle quadruplé
+        c += m * math.cos(a4)
+        s += m * math.sin(a4)
+        total += m
+    if not total or math.hypot(c, s) / total < SKEW_MIN_COHERENCE:
+        return 0.0
+    angle = -math.degrees(math.atan2(s, c)) / 4  # dans (-45, 45]
+    return round(angle, 1) if abs(angle) >= SKEW_MIN_ANGLE else 0.0
 
 
 def prepare_crop(crop: Image.Image, min_side: int, max_side: int, enhance: bool) -> Image.Image:
