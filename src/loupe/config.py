@@ -6,7 +6,7 @@ import os
 from dataclasses import dataclass, fields
 from pathlib import Path
 
-BBOX_FORMATS = ("norm1000", "pixel", "norm1")
+BBOX_FORMATS = ("norm1000", "pixel", "norm1", "yx1000")
 
 
 @dataclass
@@ -21,6 +21,7 @@ class Config:
     bbox_format: str = "norm1000"
     json_mode: bool = True
     temperature: float = 0.1
+    seed: int = -1  # >= 0 : graine envoyée au serveur (lectures reproductibles, utile pour le banc)
     timeout: float = 600.0
     concurrency: int = 2
     # Images
@@ -36,6 +37,7 @@ class Config:
     fetch_pages: int = 3
     # Inventaire
     inventory_url: str = "http://ia-5090x2:8001"
+    own_tag_prefix: str = ""  # texte des QR d'inventaire du propriétaire (ex. geekadom.com/itm/) : zones ignorées
 
     def model_for(self, role: str) -> str:
         """role: 'detect' | 'vision' | 'text'."""

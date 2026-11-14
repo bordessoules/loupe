@@ -72,7 +72,7 @@ notes existantes comme contexte. Rien n'est écrit dans l'inventaire sans `--pos
 
 Les modèles ne renvoient pas tous leurs boîtes dans le même repère. Lancer `loupe detect` sur une
 photo et ouvrir l'image annotée : si les cadres sont décalés ou à la mauvaise échelle, changer
-`LOUPE_BBOX_FORMAT` (`norm1000`, `pixel` ou `norm1`).
+`LOUPE_BBOX_FORMAT` (`norm1000`, `pixel`, `norm1`, ou `yx1000` pour Gemma 4 qui donne `[ymin, xmin, ymax, xmax]`).
 
 ## Depuis Python
 

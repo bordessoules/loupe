@@ -96,3 +96,28 @@ def test_tiles_cover_the_image():
     assert len(boxes) == 4
     assert min(b[0] for b in boxes) == 0 and max(b[2] for b in boxes) == 1
     assert min(b[1] for b in boxes) == 0 and max(b[3] for b in boxes) == 1
+
+
+def test_yx1000_swaps_axes_whatever_the_key():
+    # Gemma 4 : [ymin, xmin, ymax, xmax] même quand on lui demande bbox_2d en x d'abord
+    for key in ("bbox_2d", "box_2d"):
+        (r,) = parse_regions([{"label": "tag", "kind": "label", key: [708, 265, 911, 731]}], "yx1000", SIZE)
+        assert r.box == (0.265, 0.708, 0.731, 0.911)
+
+
+def test_text_rotation_puts_text_upright():
+    from PIL import Image, ImageDraw
+
+    from loupe.regions import text_rotation
+
+    assert [text_rotation(d) for d in ("left_to_right", "top_to_bottom", "right_to_left", "bottom_to_top")] == [0, 90, 180, 270]
+    assert text_rotation("Upside Down") == 180 and text_rotation("bottom-to-top") == 270
+    assert text_rotation(None) == text_rotation("none") == text_rotation("vertical") == text_rotation(True) == 0
+    assert text_rotation(88) == 90 and text_rotation(-90) == 270
+    # contrôle avec une vraie image : un trait en haut, texte tourné dans le sens horaire,
+    # se retrouve à droite ; la rotation renvoyée doit le remettre en haut
+    img = Image.new("L", (100, 60), 255)
+    ImageDraw.Draw(img).rectangle((0, 0, 99, 5), fill=0)
+    turned = img.rotate(-90, expand=True)  # texte tourné de 90° horaire : se lit de haut en bas
+    upright = turned.rotate(text_rotation("top_to_bottom"), expand=True)
+    assert upright.size == (100, 60) and upright.getpixel((50, 2)) == 0

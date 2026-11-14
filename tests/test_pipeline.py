@@ -168,7 +168,9 @@ def test_barcodes_are_machine_decoded_and_given_to_the_synthesis(cfg, fake, llm)
     height, width = rendered.shape[:2]
     photo = make_photo((2000, 1500))
     photo.paste(Image.frombytes("L", (width, height), rendered.tobytes()).convert("RGB"), (300, 400))
-    assert decode_codes(photo) == [{"format": "EAN-13", "text": "3017620422003"}]
+    (code,) = decode_codes(photo)
+    assert (code["format"], code["text"]) == ("EAN-13", "3017620422003")
+    assert 0.15 < code["center"][0] < 0.4 and 0.25 < code["center"][1] < 0.45  # position en fractions
 
     result = analyze([Photo("photo.jpg", photo)], cfg, llm)
     assert result["photos"][0]["codes"][0]["text"] == "3017620422003"
@@ -179,3 +181,43 @@ def test_barcodes_are_machine_decoded_and_given_to_the_synthesis(cfg, fake, llm)
 def test_crop_file_names_keep_accented_letters_readable(cfg, llm, tmp_path):
     result = analyze([Photo("photo.jpg", make_photo((800, 600)))], cfg, llm, out_dir=tmp_path)
     assert result["photos"][0]["regions"][0]["crop_file"] == "crops/p1z1-etiquette-signaletique.jpg"
+
+
+def test_labeled_identifiers_are_copied_verbatim_into_the_record(cfg, fake, llm):
+    # la synthèse les a oubliés : ils doivent quand même figurer dans la fiche
+    fake.record_reply = {**fake.record_reply, "model": None, "identifiers": {}}
+    result = analyze([Photo("photo.jpg", make_photo((800, 600)))], cfg, llm)
+    ids = {(i["label"], i["value"]) for i in result["record"]["read_identifiers"]}
+    assert ids == {("MODEL", "PB-9000-EU"), ("S/N", "7XK4-22A9-0031")}
+
+
+def test_own_inventory_tag_is_not_analyzed(fake, llm):
+    zxingcpp = pytest.importorskip("zxingcpp")
+    from dataclasses import replace
+
+    rendered = memoryview(zxingcpp.create_barcode("https://geekadom.com/itm/18814", zxingcpp.BarcodeFormat.QRCode).to_image(scale=4))
+    height, width = rendered.shape[:2]
+    photo = make_photo((2000, 1500))
+    # le QR est collé dans la zone que le faux modèle détecte
+    photo.paste(Image.frombytes("L", (width, height), rendered.tobytes()).convert("RGB"), (1300, 850))
+    cfg = replace(llm.cfg, own_tag_prefix="geekadom.com/itm/")
+    result = analyze([Photo("photo.jpg", photo)], cfg, LLM(cfg, client=llm.client))
+    assert result["photos"][0]["regions"] == [] and result["photos"][0]["detection"] == "none"
+    assert result["photos"][0]["codes"][0]["own_tag"] is True
+    assert "geekadom" not in fake.of("record")[0]["body"]["messages"][1]["content"][-1]["text"]
+
+
+def test_identical_photos_are_analyzed_once():
+    from loupe.pipeline import dedupe_photos
+
+    a, b = make_photo((400, 300)), make_photo((400, 300))
+    c = make_photo((300, 400))
+    assert [p.name for p in dedupe_photos([Photo("a.jpg", a), Photo("a_mw8Gl1y.jpg", b), Photo("c.jpg", c)])] == ["a.jpg", "c.jpg"]
+
+
+def test_bare_reference_lines_are_kept_but_not_plain_words():
+    from loupe.pipeline import read_identifiers
+
+    finding = {"text": ["HDD: 5K1000-1000", "HTS541010A9E662", "WARRANTY", "18814", "Made in Thailand"]}
+    photos = [{"name": "p.jpg", "codes": [], "regions": [{"id": "p1z1", "label": "label", "finding": finding}]}]
+    assert [i["value"] for i in read_identifiers(photos)] == ["HTS541010A9E662"]

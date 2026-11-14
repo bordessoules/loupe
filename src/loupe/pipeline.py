@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import unicodedata
@@ -13,7 +14,7 @@ from typing import Callable
 from PIL import Image
 
 from . import prompts
-from .codes import decode_codes
+from .codes import decode_codes, is_own_tag
 from .config import Config
 from .imaging import annotate, crop_region, fit, prepare_crop, to_data_url
 from .llm import LLM, LLMError, LLMResponseError
@@ -33,7 +34,8 @@ class Photo:
     image: Image.Image  # original pleine résolution, déjà orienté
 
 
-def detect(llm: LLM, cfg: Config, overview: Image.Image, image_index: int = 0) -> tuple[str, list[Region], str]:
+def detect(llm: LLM, cfg: Config, overview: Image.Image, image_index: int = 0,
+           skip_points: list[list[float]] | None = None) -> tuple[str, list[Region], str]:
     """Passe 1 sur une photo. Renvoie (objet supposé, zones, origine des zones).
 
     origine : "model" (le modèle a localisé), "none" (il n'a rien jugé utile),
@@ -46,11 +48,14 @@ def detect(llm: LLM, cfg: Config, overview: Image.Image, image_index: int = 0) -
     except LLMResponseError:
         data = None
     guess = str(data.get("object_guess") or "") if isinstance(data, dict) else ""
-    regions = merge_regions(parse_regions(data, cfg.bbox_format, overview.size, image_index), cfg.max_regions)
+    parsed = parse_regions(data, cfg.bbox_format, overview.size, image_index)
+    kept = [r for r in parsed if not any(_inside(pt, r.box) for pt in skip_points or [])]
+    # une zone qui contient le QR d'inventaire du propriétaire ne dit rien de l'objet
+    regions = merge_regions(kept, cfg.max_regions)
     listed = isinstance(data, dict) and isinstance(data.get("regions"), list)
     if regions:
         origin = "model"
-    elif listed and not data["regions"]:
+    elif listed and (not data["regions"] or parsed):  # rien, ou seulement l'étiquette d'inventaire
         origin = "none"
     else:
         origin = "tiles"
@@ -69,6 +74,73 @@ def read_region(llm: LLM, cfg: Config, crop: Image.Image, region: Region, object
     except LLMResponseError as exc:
         return {"error": str(exc)}
     return finding if isinstance(finding, dict) else {"error": "réponse inattendue", "raw": finding}
+
+
+def _inside(point: list[float], box) -> bool:
+    return box[0] <= point[0] <= box[2] and box[1] <= point[1] <= box[3]
+
+
+def dedupe_photos(photos: list[Photo]) -> list[Photo]:
+    """Retire les photos identiques au pixel près (l'inventaire stocke souvent deux copies renommées)."""
+    seen: set[str] = set()
+    kept = []
+    for p in photos:
+        digest = hashlib.sha1(p.image.tobytes()).hexdigest()
+        if digest not in seen:
+            seen.add(digest)
+            kept.append(p)
+    return kept
+
+
+# Identifiants étiquetés sur l'objet : « P/N: 0J38093 », « S/N D8G0GS5D », « Model No.: CMPSU-600CX »…
+_ID_LABEL = re.compile(
+    r"(?<![A-Z0-9])(P\s*/\s*N|S\s*/\s*N|PN|SN|MPN|SKU|EAN|UPC|GTIN|REF|"
+    r"MODEL(?:\s*(?:NO\.?|NUMBER|NAME|#))?|PART\s*(?:NO\.?|NUMBER|#)|SERIAL(?:\s*(?:NO\.?|NUMBER|#))?)"
+    r"\s*[:#.]?\s*([A-Z0-9][A-Z0-9\-./]{3,})", re.IGNORECASE)
+
+
+_BARE_REF = re.compile(r"[A-Z0-9][A-Z0-9\-./]{6,}[A-Z0-9]")  # un seul « mot », majuscules et chiffres
+
+
+def _text_lines(finding: dict) -> list[str]:
+    lines = []
+    for t in finding.get("text") or []:
+        if isinstance(t, str):
+            lines.append(t)
+        elif isinstance(t, dict):
+            lines.extend(str(v) for v in t.values() if isinstance(v, str))
+    return lines
+
+
+def read_identifiers(report_photos: list[dict]) -> list[dict]:
+    """Identifiants recopiés tels quels depuis les lectures rapprochées et les codes décodés.
+
+    Le modèle de synthèse peut oublier ou retaper une référence lue correctement en gros plan :
+    on les reporte nous-mêmes dans la fiche, sans passer par lui.
+    """
+    out: list[dict] = []
+    seen: set[str] = set()
+
+    def add(label: str, value: str, source: str) -> None:
+        value = value.strip(" .,;")
+        key = re.sub(r"[\s\-./]", "", value.upper())
+        if len(key) >= 4 and any(c.isdigit() for c in key) and key not in seen:
+            seen.add(key)
+            out.append({"label": label, "value": value, "source": source})
+
+    for photo in report_photos:
+        for code in photo["codes"]:
+            if not code.get("own_tag"):
+                add(code["format"], code["text"], f"{photo['name']} (code décodé)")
+        for region in photo["regions"]:
+            for line in _text_lines(region.get("finding") or {}):
+                source = f"{region['id']} {region['label']}"
+                for m in _ID_LABEL.finditer(line):
+                    add(re.sub(r"\s+", "", m.group(1)).upper(), m.group(2), source)
+                # une ligne qui n'est qu'une référence (« HTS541010A9E662 » sous « HDD: 5K1000-1000 »)
+                if _BARE_REF.fullmatch(line.strip()) and re.search(r"[A-Za-z]", line):
+                    add("REF?", line.strip(), source)
+    return out
 
 
 def _slug(text: str) -> str:
@@ -90,7 +162,13 @@ def analyze(photos: list[Photo], cfg: Config, llm: LLM, search=None, context: st
         # Passe 1 — détection sur la vue d'ensemble de chaque photo
         log(f"Détection des zones d'intérêt sur {len(photos)} photo(s)…")
         overviews = [fit(p.image, cfg.overview_side) for p in photos]
-        detections = list(pool.map(lambda i: detect(llm, cfg, overviews[i], i), range(len(photos))))
+        codes = [decode_codes(p.image) for p in photos]
+        for photo_codes in codes:
+            for code in photo_codes:
+                if is_own_tag(code, cfg.own_tag_prefix):
+                    code["own_tag"] = True
+        skips = [[c["center"] for c in photo_codes if c.get("own_tag")] for photo_codes in codes]
+        detections = list(pool.map(lambda i: detect(llm, cfg, overviews[i], i, skips[i]), range(len(photos))))
 
         report_photos: list[dict] = []
         jobs: list[tuple[dict, Region, Image.Image, str]] = []
@@ -98,14 +176,17 @@ def analyze(photos: list[Photo], cfg: Config, llm: LLM, search=None, context: st
             log(f"  {photo.name} : {len(regions)} zone(s) [{origin}]" + (f" — {guess}" if guess else ""))
             entry = {
                 "name": photo.name, "size": list(photo.image.size), "object_guess": guess,
-                "detection": origin, "codes": decode_codes(photo.image), "regions": [],
+                "detection": origin, "codes": codes[i], "regions": [],
             }
             for region in regions:
                 # le recadrage part de l'original, pas de la vue d'ensemble réduite
-                crop = prepare_crop(crop_region(photo.image, region.box, cfg.padding),
-                                    cfg.crop_min_side, cfg.crop_max_side, cfg.enhance and region.is_text)
+                crop = crop_region(photo.image, region.box, cfg.padding)
+                if region.rotation % 360:
+                    # texte de travers sur la photo : le modèle le lit bien mieux à l'endroit
+                    crop = crop.rotate(region.rotation, expand=True, fillcolor="white")
+                crop = prepare_crop(crop, cfg.crop_min_side, cfg.crop_max_side, cfg.enhance and region.is_text)
                 item = {"id": region.id, "label": region.label, "kind": region.kind,
-                        "box": [round(v, 4) for v in region.box]}
+                        "box": [round(v, 4) for v in region.box], "rotation": region.rotation}
                 if out_dir:
                     item["crop_file"] = f"crops/{region.id}-{_slug(region.label)}.jpg"
                     crop.save(out_dir / item["crop_file"], quality=92)
@@ -129,6 +210,7 @@ def analyze(photos: list[Photo], cfg: Config, llm: LLM, search=None, context: st
     # Passe 3 — fiche de l'objet
     log("Rédaction de la fiche…")
     record = _synthesize(llm, cfg, overviews, report_photos, context)
+    record["read_identifiers"] = read_identifiers(report_photos)
     result: dict = {"photos": report_photos, "record": record, "research": None, "web_results": []}
 
     # Passe 4 — enrichissement web
@@ -153,7 +235,7 @@ def _synthesize(llm: LLM, cfg: Config, overviews: list[Image.Image], report_phot
         {"photo": p["name"], "region": r["label"], "kind": r["kind"], **r.get("finding", {})}
         for p in report_photos for r in p["regions"] if "error" not in r.get("finding", {})
     ]
-    codes = [c for p in report_photos for c in p["codes"]]
+    codes = [{"format": c["format"], "text": c["text"]} for p in report_photos for c in p["codes"] if not c.get("own_tag")]
     parts = [f"Close-up findings:\n{json.dumps(close_ups, ensure_ascii=False, indent=1)}"]
     if codes:
         parts.append(f"Machine-decoded codes:\n{json.dumps(codes, ensure_ascii=False)}")
@@ -162,6 +244,12 @@ def _synthesize(llm: LLM, cfg: Config, overviews: list[Image.Image], report_phot
     parts.append("Write the inventory record of this object.")
     images = [to_data_url(fit(o, SYNTHESIS_SIDE), quality=85) for o in overviews[:SYNTHESIS_PHOTOS]]
     record = llm.chat_json(prompts.synthesis_system(cfg.language), "\n\n".join(parts), images, max_tokens=3072)
+    if isinstance(record, dict) and not (record.get("title") or record.get("brand")):
+        # un petit modèle renvoie parfois un sous-objet du schéma (ex. Gemma 12B : seulement les identifiants)
+        parts[-1] = "Write the COMPLETE inventory record of this object, with every key of the schema, title first."
+        retry = llm.chat_json(prompts.synthesis_system(cfg.language), "\n\n".join(parts), images, max_tokens=3072)
+        if isinstance(retry, dict) and (retry.get("title") or retry.get("brand")):
+            record = retry
     if not isinstance(record, dict):
         raise LLMError("la synthèse n'a pas renvoyé d'objet JSON")
     queries = record.get("search_queries")

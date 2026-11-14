@@ -12,11 +12,18 @@ _COORDS = {
     "pixel": "pixel coordinates in this image, which is {w} pixels wide and {h} pixels high, "
              "(0, 0) being the top-left corner",
     "norm1": "fractions from 0.0 to 1.0 of the image width and height, (0, 0) being the top-left corner",
+    "yx1000": "integers from 0 to 1000 relative to the image: (0, 0) is the top-left corner and "
+              "(1000, 1000) the bottom-right corner, whatever the image's real size",
 }
 
 
 def detect_system(bbox_format: str, size: tuple[int, int], max_regions: int) -> str:
     coords = _COORDS[bbox_format].format(w=size[0], h=size[1])
+    # Gemma (comme Gemini) donne [ymin, xmin, ymax, xmax] quoi qu'on lui demande : on lui demande donc sa convention
+    if bbox_format == "yx1000":
+        order, key, box = "[y1, x1, y2, x2] = top, left, bottom, right", "box_2d", "[y1, x1, y2, x2]"
+    else:
+        order, key, box = "[x1, y1, x2, y2] = left, top, right, bottom", "bbox_2d", "[x1, y1, x2, y2]"
     return f"""You inspect a photo of an object for an inventory. Your only job here is to LOCATE the \
 regions that deserve a close-up look; another pass will read them at full resolution.
 
@@ -34,12 +41,17 @@ Rules:
 - Boxes must be tight around the region; do not add any margin yourself.
 - Small text that you cannot read from here is exactly what must be boxed.
 - If nothing deserves a close-up, return an empty list.
+- "text_direction": the direction in which the text of the region reads, as it appears in THIS \
+photo (objects are often photographed sideways or upside down): "left_to_right" for normal text, \
+"top_to_bottom" if the lines run downwards (text turned clockwise), "bottom_to_top" if they run \
+upwards (turned counter-clockwise), "right_to_left" if the text is upside down. Pick the closest \
+one for slanted text. Use "none" for regions without text.
 
-Coordinates are [x1, y1, x2, y2] = left, top, right, bottom, as {coords}.
+Coordinates are {order}, as {coords}.
 
 Answer with one JSON object and nothing else:
 {{"object_guess": "what the object seems to be, in a few words",
- "regions": [{{"label": "short name of the region", "kind": "label|text|barcode|logo|connector|damage|detail", "bbox_2d": [x1, y1, x2, y2]}}]}}"""
+ "regions": [{{"label": "short name of the region", "kind": "label|text|barcode|logo|connector|damage|detail", "{key}": {box}, "text_direction": "left_to_right|top_to_bottom|bottom_to_top|right_to_left|none"}}]}}"""
 
 
 def region_system(language: str) -> str:

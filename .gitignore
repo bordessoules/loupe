@@ -4,3 +4,6 @@ out/
 *.egg-info/
 __pycache__/
 .pytest_cache/
+work/
+bench/photos/
+bench/results/

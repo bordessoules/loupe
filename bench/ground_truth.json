@@ -1,0 +1,29 @@
+{
+  "_doc": "Identifiants vérifiés à l'œil sur recadrage pleine résolution (et par zxing quand un code-barres les porte), 13/11/2026. must = doit apparaître dans la fiche ; must_not = lecture fausse déjà observée (hallucination).",
+  "items": {
+    "1774": {"what": "batterie KYUER pour MSI, étiquette inclinée ~65°",
+             "must": ["BTY-M491", "11.4V", "52.4Wh", "4600mAh", "13.05V", "3ICP6/71/74", "KYUER"],
+             "must_not": ["3IC367174", "11.1V", "12.60V"]},
+    "1754": {"what": "boîte ASUS RTX 5060 Ti, petite étiquette sur la tranche",
+             "must": ["DUAL-RTX5060TI-O16G", "T6YVYZ02X464GCW", "ASUS"],
+             "must_not": ["DUAL-RTX5060TI-016G"]},
+    "1283": {"what": "disque HGST 2.5\", étiquette dense",
+             "must": ["HTS541010A9E662", "0J38093", "D8G0GS5D", "H2T10001654S", "5400RPM", "1TB", "HGST"],
+             "must_not": []},
+    "834":  {"what": "CPU AMD Athlon, sérigraphie claire sur fond noir",
+             "must": ["AXDA2800DKV4D", "AQXCA0340MPMW", "Athlon"],
+             "must_not": ["AXDA2800DKVAD", "AXDA2800DKY4D", "AXDA2B00DKV4D"]},
+    "679":  {"what": "2 SSD Silicon Power A55 en blister, texte minuscule au dos",
+             "must": ["SP512GBSS3A55S25", "4712702659122", "A55", "512"],
+             "must_not": []},
+    "962":  {"what": "RAM OWC, étiquette à l'envers (180°)",
+             "must": ["OWC1333D3MPE16G", "2722052220", "OWC"],
+             "must_not": ["2722062220", "OWC133D3MPE16G"]},
+    "1509": {"what": "alimentation Corsair, plaque signalétique",
+             "must": ["CMPSU-600CX", "CX600", "Corsair"],
+             "must_not": []},
+    "1972": {"what": "boîte Google Pixel 9a vide + câble, peu de texte",
+             "must": ["Pixel 9a"],
+             "must_not": []}
+  }
+}

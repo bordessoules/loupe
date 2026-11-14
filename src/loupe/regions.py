@@ -36,6 +36,7 @@ class Region:
     box: Box
     image_index: int = 0
     id: str = ""
+    rotation: int = 0  # degrés, sens anti-horaire (convention Pillow) : redresse le texte avant lecture
 
     @property
     def is_text(self) -> bool:
@@ -149,17 +150,22 @@ def _items(data: Any) -> Iterable[dict]:
 
 def parse_regions(data: Any, fmt: str, sent_size: tuple[int, int], image_index: int = 0) -> list[Region]:
     """Lit la réponse de détection. Les entrées illisibles sont ignorées, jamais inventées."""
+    yx = fmt == "yx1000"  # Gemma : [ymin, xmin, ymax, xmax] même sous la clé bbox_2d
+    if yx:
+        fmt = "norm1000"
     found: list[tuple[dict, list[float]]] = []
     for item in _items(data):
         vals = None
         for key in ("bbox_2d", "bbox", "box", "box_2d", "coordinates", "bounding_box"):
             if key in item:
                 vals = _numbers(item[key])
-                if vals and key == "box_2d":  # convention Gemini : [ymin, xmin, ymax, xmax]
+                if vals and (key == "box_2d" or yx):  # convention Gemini : [ymin, xmin, ymax, xmax]
                     vals = [vals[1], vals[0], vals[3], vals[2]]
                 break
         else:
             vals = _numbers(item)
+            if vals and yx:
+                vals = [vals[1], vals[0], vals[3], vals[2]]
         if vals:
             found.append((item, vals))
     fmt = resolve_format([v for _, vals in found for v in vals], fmt)
@@ -173,8 +179,39 @@ def parse_regions(data: Any, fmt: str, sent_size: tuple[int, int], image_index: 
         if kind not in KINDS:
             kind = "detail"
         label = str(item.get("label") or item.get("name") or item.get("description") or kind).strip()
-        regions.append(Region(label=label[:80], kind=kind, box=box, image_index=image_index))
+        regions.append(Region(label=label[:80], kind=kind, box=box, image_index=image_index,
+                              rotation=text_rotation(item.get("text_direction"))))
     return regions
+
+
+def text_rotation(direction: Any) -> int:
+    """Angle (degrés, anti-horaire, pour Image.rotate) qui remet à l'endroit un texte lu dans `direction`.
+
+    `direction` est la valeur brute "text_direction" du modèle : en principe "left_to_right",
+    "top_to_bottom", "bottom_to_top", "right_to_left" ou "none", mais un modèle local peut aussi
+    renvoyer None, une autre casse, un synonyme ("vertical", "upside down") ou un nombre.
+
+    Un nombre est lu comme l'angle dont le texte est tourné dans le sens horaire (90 = se lit
+    de haut en bas), arrondi au quart de tour. Ambigu ("vertical") ou inconnu → 0 : mieux vaut
+    ne pas tourner que tourner dans le mauvais sens.
+    """
+    if isinstance(direction, bool) or direction is None:
+        return 0
+    if isinstance(direction, (int, float)):
+        return round(float(direction) / 90) % 4 * 90
+    key = re.sub(r"[\s\-]+", "_", str(direction).strip().lower())
+    return _DIRECTION_ROTATION.get(key, 0)
+
+
+# angle anti-horaire (Image.rotate) qui remet le texte à l'endroit
+_DIRECTION_ROTATION = {
+    **dict.fromkeys(("left_to_right", "ltr", "normal", "horizontal", "upright", "0"), 0),
+    **dict.fromkeys(("top_to_bottom", "ttb", "downward", "downwards", "rotated_clockwise", "clockwise",
+                     "cw", "90"), 90),
+    **dict.fromkeys(("right_to_left", "rtl", "upside_down", "inverted", "180"), 180),
+    **dict.fromkeys(("bottom_to_top", "btt", "upward", "upwards", "rotated_counterclockwise",
+                     "counterclockwise", "counter_clockwise", "anticlockwise", "ccw", "270", "_90"), 270),
+}
 
 
 def merge_regions(regions: list[Region], max_regions: int) -> list[Region]:
@@ -190,7 +227,8 @@ def merge_regions(regions: list[Region], max_regions: int) -> list[Region]:
             if iou(r.box, k.box) > 0.5:
                 # la zone de texte donne son nom à la fusion
                 winner = r if (r.is_text and not k.is_text) else k
-                kept[i] = Region(winner.label, winner.kind, _union(r.box, k.box), k.image_index)
+                kept[i] = Region(winner.label, winner.kind, _union(r.box, k.box), k.image_index,
+                                 rotation=winner.rotation)
                 break
         else:
             kept.append(r)

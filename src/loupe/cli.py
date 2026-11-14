@@ -10,7 +10,7 @@ from .config import load_config
 from .imaging import annotate, fit, load_image
 from .inventory import IMAGE_EXTENSIONS, Inventory, InventoryError, item_context
 from .llm import LLM, LLMError
-from .pipeline import Photo, analyze, detect
+from .pipeline import Photo, analyze, dedupe_photos, detect
 from .report import render_markdown
 from .research import make_search
 
@@ -46,7 +46,7 @@ def _search(cfg, enabled: bool):
 def cmd_analyze(args) -> int:
     cfg = load_config()
     paths = _photo_paths(args.photos)
-    photos = [Photo(p.name, load_image(p)) for p in paths]
+    photos = dedupe_photos([Photo(p.name, load_image(p)) for p in paths])
     out_dir = Path(args.out or Path("out") / paths[0].stem)
     result = analyze(photos, cfg, LLM(cfg), _search(cfg, args.web), args.context or "", out_dir, _log)
     print(render_markdown(result))
@@ -61,7 +61,9 @@ def cmd_item(args) -> int:
     if not files:
         raise SystemExit(f"l'item {item['id']} ({item.get('name')}) n'a aucune photo")
     _log(f"Item {item['id']} « {item.get('name')} » : {len(files)} photo(s)")
-    photos = [Photo(Path(f["file"]).name, load_image(inventory.download(f))) for f in files]
+    photos = dedupe_photos([Photo(Path(f["file"]).name, load_image(inventory.download(f))) for f in files])
+    if len(photos) < len(files):
+        _log(f"  {len(files) - len(photos)} photo(s) en double ignorée(s)")
     out_dir = Path(args.out or Path("out") / f"item-{item['id']}")
     result = analyze(photos, cfg, LLM(cfg), _search(cfg, args.web), item_context(item), out_dir, _log)
     print(render_markdown(result))
@@ -95,7 +97,15 @@ def cmd_models(args) -> int:
     return 0
 
 
+def _utf8_console() -> None:
+    """La console Windows est en cp1252 : sans ça, « ← », « ≈ » ou un texte lu sur une étiquette font planter print."""
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure") and (stream.encoding or "").lower().replace("-", "") != "utf8":
+            stream.reconfigure(encoding="utf-8", errors="replace")
+
+
 def main(argv: list[str] | None = None) -> int:
+    _utf8_console()
     parser = argparse.ArgumentParser(prog="loupe", description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
 

@@ -67,6 +67,8 @@ class LLM:
             "temperature": self.cfg.temperature,
             "max_tokens": max_tokens,
         }
+        if self.cfg.seed >= 0:
+            payload["seed"] = self.cfg.seed
         use_json = json_mode and self._json_mode
         if use_json:
             payload["response_format"] = {"type": "json_object"}

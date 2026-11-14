@@ -41,6 +41,9 @@ def render_markdown(result: dict, with_regions: bool = True) -> str:
         out += ["## État", "", str(record["condition"]), ""]
     if record.get("specs"):
         out += ["## Caractéristiques lues sur l'objet", "", *_table(record["specs"])]
+    if record.get("read_identifiers"):
+        out += ["## Identifiants lus (recopiés tels quels)", "",
+                *_bullets([f"{i['label']} : `{i['value']}` — {i['source']}" for i in record["read_identifiers"]])]
     if record.get("visible_text"):
         out += ["## Texte relevé", "", *_bullets(record["visible_text"])]
     if record.get("uncertainties"):
