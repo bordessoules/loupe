@@ -41,13 +41,21 @@ def render_markdown(result: dict, with_regions: bool = True) -> str:
         out += ["## État", "", str(record["condition"]), ""]
     if record.get("specs"):
         out += ["## Caractéristiques lues sur l'objet", "", *_table(record["specs"])]
+    if record.get("doubtful_readings"):
+        out += ["## Lectures douteuses (deux lectures en désaccord, à vérifier sur l'objet)", "",
+                *_bullets([" ou ".join(f"`{v}`" for v in d["variants"]) + f" — {d['region']}"
+                           for d in record["doubtful_readings"]])]
     if record.get("read_identifiers"):
         out += ["## Identifiants lus (recopiés tels quels)", "",
-                *_bullets([f"{i['label']} : `{i['value']}` — {i['source']}" for i in record["read_identifiers"]])]
+                *_bullets([f"{i['label']} : `{i['value']}` — {i['source']}" + (f" (douteux : {i['doubt']})" if i.get("doubt") else "")
+                           for i in record["read_identifiers"]])]
     if record.get("visible_text"):
         out += ["## Texte relevé", "", *_bullets(record["visible_text"])]
     if record.get("uncertainties"):
         out += ["## Incertitudes", "", *_bullets(record["uncertainties"])]
+    if result.get("synthesis_fixes"):
+        out += ["## Recopies corrigées (la rédaction avait retapé une lecture)", "",
+                *_bullets([f"`{f['written']}` → `{f['read']}` (lu sur l'objet)" for f in result["synthesis_fixes"]])]
 
     if research and not research.get("error"):
         match = _MATCH.get(research.get("match"), research.get("match") or "?")

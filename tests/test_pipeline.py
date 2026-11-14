@@ -221,3 +221,29 @@ def test_bare_reference_lines_are_kept_but_not_plain_words():
     finding = {"text": ["HDD: 5K1000-1000", "HTS541010A9E662", "WARRANTY", "18814", "Made in Thailand"]}
     photos = [{"name": "p.jpg", "codes": [], "regions": [{"id": "p1z1", "label": "label", "finding": finding}]}]
     assert [i["value"] for i in read_identifiers(photos)] == ["HTS541010A9E662"]
+
+
+def test_known_inventory_numbers_are_kept_out_of_the_record(cfg, fake, llm):
+    # le QR de l'étiquette n'a pas été décodé : seule la lecture « 18413 » trahit l'étiquette d'inventaire
+    from loupe.pipeline import own_tag_numbers
+
+    assert own_tag_numbers('{"body": "Geek17744", "url": "http://geekadom.com/itm/18300"}') == {"17744", "18300"}
+    fake.region_reply = {"text": ["18413"], "observations": "étiquette blanche avec QR"}
+    result = analyze([Photo("photo.jpg", make_photo((800, 600)))], cfg, llm, own_tags={"18413", "17744"})
+    assert result["photos"][0]["regions"][0]["own_tag"] is True
+    synthesis = fake.of("record")[0]["body"]["messages"][1]["content"][-1]["text"]
+    assert '"18413"' not in synthesis.split("Owner's own inventory stickers")[0]  # absent des lectures transmises
+    assert "17744, 18413" in synthesis  # mais signalé comme étiquette à ignorer
+    assert all(i["value"] != "18413" for i in result["record"]["read_identifiers"])
+
+
+def test_scrub_own_tags_removes_only_what_cites_the_tag():
+    from loupe.pipeline import scrub_own_tags
+
+    record = {"title": "Alimentation Corsair CX600", "identifiers": {"serial_number": "121893004"},
+              "description": "Bloc Corsair noir. L'étiquette 21893 est collée dessus. Bon état.",
+              "uncertainties": ["L'étiquette de l'inventaire '21893' est apposée", "Ventilateur non testé"]}
+    clean = scrub_own_tags(record, {"21893"})
+    assert clean["description"] == "Bloc Corsair noir. Bon état."
+    assert clean["uncertainties"] == ["Ventilateur non testé"]
+    assert clean["identifiers"]["serial_number"] == "121893004"  # un numéro qui CONTIENT 21893 n'est pas l'étiquette

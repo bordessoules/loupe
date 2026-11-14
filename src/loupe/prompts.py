@@ -88,6 +88,8 @@ Rules:
 existing notes (which may be wrong or outdated).
 - Copy identifiers (model, serial, part numbers) exactly as transcribed. If a transcription \
 contains "?" or two readings disagree, report it in "uncertainties" instead of picking one silently.
+- Never "correct" an identifier from your own knowledge: a product you do not know may simply be \
+newer than your training data. Write what the label says, everywhere in the record (title included).
 - State only what the photos support. No specifications from memory: those belong to the web \
 research step. Anything you infer rather than read goes in "uncertainties".
 - Write in {language}. Transcribed text stays verbatim.

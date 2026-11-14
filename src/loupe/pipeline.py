@@ -13,7 +13,7 @@ from typing import Callable
 
 from PIL import Image
 
-from . import prompts
+from . import consensus, prompts
 from .codes import decode_codes, is_own_tag
 from .config import Config
 from .imaging import annotate, crop_region, fit, prepare_crop, to_data_url
@@ -76,6 +76,113 @@ def read_region(llm: LLM, cfg: Config, crop: Image.Image, region: Region, object
     return finding if isinstance(finding, dict) else {"error": "réponse inattendue", "raw": finding}
 
 
+def _make_crop(image: Image.Image, region: Region, cfg: Config, padding: float, min_side: int) -> Image.Image:
+    crop = crop_region(image, region.box, padding)
+    if region.rotation % 360:
+        # texte de travers sur la photo : le modèle le lit bien mieux à l'endroit
+        crop = crop.rotate(region.rotation, expand=True, fillcolor="white")
+    return prepare_crop(crop, min_side, cfg.crop_max_side, cfg.enhance and region.is_text)
+
+
+def collect_doubts(report_photos: list[dict]) -> list[dict]:
+    """Identifiants lus différemment par les deux lectures d'une zone.
+
+    Un code-barres décodé (lecture exacte) tranche quand il porte l'une des deux variantes ;
+    sinon on garde les deux, marquées douteuses, sans choisir.
+    """
+    exact = [c["text"] for p in report_photos for c in p["codes"] if not c.get("own_tag")]
+    doubts, covered = [], set()
+
+    def add(a: str, b: str, where: str) -> None:
+        key = frozenset((consensus.norm(a), consensus.norm(b)))
+        if key in covered:
+            return
+        covered.add(key)
+        doubts.append({"variants": [a, b], "region": where, "resolved": consensus.resolve({"a": a, "b": b}, exact)})
+
+    # 1. les deux lectures d'une même zone se contredisent
+    for p in report_photos:
+        for r in p["regions"]:
+            for c in (r.get("comparison") or {}).get("conflicts", []):
+                add(c["a"], c["b"], f"{r['id']} {r['label']}")
+    # 2. un même identifiant lu différemment dans deux zones (ou photos) de l'objet
+    tokens = [(tok, f"{r['id']} {r['label']}")
+              for p in report_photos for r in p["regions"] if not r.get("own_tag")
+              for tok in consensus.id_tokens(_text_lines(r.get("finding") or {})
+                                             + _text_lines(r.get("second_finding") or {}))]
+    exact_keys = {consensus.norm(e) for e in exact}
+    for pair in consensus.near_duplicates(tokens):
+        if not {consensus.norm(pair["a"]), consensus.norm(pair["b"])} <= exact_keys:  # deux codes exacts : deux valeurs réelles
+            add(pair["a"], pair["b"], " / ".join(pair["zones"]))
+    return doubts
+
+
+def _apply_doubts(record: dict, doubts: list[dict]) -> dict:
+    """Corrige les variantes battues par un code-barres et rend visibles les doutes non tranchés."""
+    for d in doubts:
+        if d["resolved"]:
+            for loser in (v for v in d["variants"] if v != d["resolved"]):
+                record = _replace_token(record, loser, d["resolved"])
+    open_doubts = [d for d in doubts if not d["resolved"]]
+    if open_doubts:
+        record["doubtful_readings"] = [{"variants": d["variants"], "region": d["region"]} for d in open_doubts]
+    return record
+
+
+def anchor_to_readings(record: dict, report_photos: list[dict], doubts: list[dict]) -> tuple[dict, list[dict]]:
+    """Ramène sur la lecture tout identifiant que la synthèse a retapé à 1-2 caractères près.
+
+    La synthèse « corrige » parfois ce qu'elle juge impossible d'après ce qu'elle sait
+    (« DUAL-RTX5060TI-O16G » lu en gros plan, « RTX4060 » écrit dans la fiche, la série 50 lui
+    étant inconnue). Un identifiant de la fiche qui n'a été lu nulle part mais ressemble à un
+    seul identifiant lu est cette lecture mal recopiée : on remet la lecture. Les variantes d'un
+    doute non tranché sont des lectures elles aussi, on n'y touche pas.
+    """
+    losers = {consensus.norm(v) for d in doubts if d["resolved"] for v in d["variants"] if v != d["resolved"]}
+    lines = [c["text"] for p in report_photos for c in p["codes"] if not c.get("own_tag")]
+    lines += [line for p in report_photos for r in p["regions"] if not r.get("own_tag")
+              for line in _text_lines(r.get("finding") or {}) + _text_lines(r.get("second_finding") or {})]
+    read = {consensus.norm(t): t for t in consensus.id_tokens(lines) if consensus.norm(t) not in losers}
+    # découpées comme les lectures : un code « T6YVYZ02X464GCW# » couvre l'identifiant « T6YVYZ02X464GCW »
+    extra = [d["resolved"] for d in doubts if d["resolved"]] + [v for d in doubts if not d["resolved"] for v in d["variants"]]
+    read.update({consensus.norm(t): t for t in consensus.id_tokens(extra)})
+
+    fixes: dict[str, str] = {}
+
+    def check(text: str) -> None:
+        for tok in consensus.id_tokens([text]):
+            key = consensus.norm(tok)
+            if key in read or tok in fixes:
+                continue
+            near = [r for k, r in read.items() if consensus.close(key, k)]
+            if len(near) == 1:
+                fixes[tok] = near[0]
+
+    def walk(value) -> None:
+        if isinstance(value, dict):
+            for v in value.values():
+                walk(v)
+        elif isinstance(value, list):
+            for v in value:
+                walk(v)
+        elif isinstance(value, str):
+            check(value)
+
+    walk({k: v for k, v in record.items() if k not in ("read_identifiers", "doubtful_readings")})
+    for written, original in fixes.items():
+        record = _replace_token(record, written, original)
+    return record, [{"written": w, "read": r} for w, r in fixes.items()]
+
+
+def _replace_token(value, old: str, new: str):
+    pattern = re.compile(r"(?<![A-Za-z0-9])" + re.escape(old) + r"(?![A-Za-z0-9])")
+    if isinstance(value, dict):
+        return {k: _replace_token(v, old, new) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_replace_token(v, old, new) for v in value]
+    return pattern.sub(new, value) if isinstance(value, str) else value
+
+
 def _inside(point: list[float], box) -> bool:
     return box[0] <= point[0] <= box[2] and box[1] <= point[1] <= box[3]
 
@@ -133,7 +240,10 @@ def read_identifiers(report_photos: list[dict]) -> list[dict]:
             if not code.get("own_tag"):
                 add(code["format"], code["text"], f"{photo['name']} (code décodé)")
         for region in photo["regions"]:
-            for line in _text_lines(region.get("finding") or {}):
+            if region.get("own_tag"):
+                continue
+            # la relecture peut voir un identifiant manqué par la 1re lecture
+            for line in _text_lines(region.get("finding") or {}) + _text_lines(region.get("second_finding") or {}):
                 source = f"{region['id']} {region['label']}"
                 for m in _ID_LABEL.finditer(line):
                     add(re.sub(r"\s+", "", m.group(1)).upper(), m.group(2), source)
@@ -143,14 +253,64 @@ def read_identifiers(report_photos: list[dict]) -> list[dict]:
     return out
 
 
+def _mark_doubts(identifiers: list[dict], doubts: list[dict]) -> list[dict]:
+    """Annote les identifiants recopiés : variante douteuse (« doubt ») ou battue par un code-barres (retirée)."""
+    losers = {consensus.norm(v) for d in doubts if d["resolved"] for v in d["variants"] if v != d["resolved"]}
+    out = []
+    for ident in identifiers:
+        key = consensus.norm(ident["value"])
+        if key in losers:
+            continue
+        for d in doubts:
+            if not d["resolved"] and key in {consensus.norm(v) for v in d["variants"]}:
+                ident = {**ident, "doubt": " / ".join(d["variants"])}
+        out.append(ident)
+    return out
+
+
 def _slug(text: str) -> str:
     ascii_text = unicodedata.normalize("NFKD", text).encode("ascii", "ignore").decode()
     return re.sub(r"[^a-z0-9]+", "-", ascii_text.lower()).strip("-")[:30] or "zone"
 
 
+def own_tag_numbers(text: str) -> set[str]:
+    """Numéros d'étiquettes d'inventaire du propriétaire cités dans un texte (« Geek17744 », « geekadom.com/itm/18300 »)."""
+    return set(re.findall(r"geek(?:adom\.com/itm/)?\s*(\d{4,6})\b", text, re.IGNORECASE))
+
+
+def _only_own_tags(finding: dict, numbers: set[str]) -> bool:
+    """Vrai si tout le texte lu dans la zone n'est que des numéros d'étiquette du propriétaire."""
+    tokens = [t for line in _text_lines(finding) for t in re.findall(r"[A-Za-z0-9]+", line)]
+    return bool(tokens) and all(t in numbers for t in tokens)
+
+
+def scrub_own_tags(value, numbers: set[str]):
+    """Retire de la fiche toute mention des étiquettes d'inventaire du propriétaire.
+
+    Le modèle les répète parfois malgré la consigne (souvent dans « uncertainties ») : on enlève
+    les éléments de liste et les phrases qui les citent, sans toucher au reste.
+    """
+    if not numbers:
+        return value
+    hit = re.compile(r"(?<!\d)(?:" + "|".join(map(re.escape, sorted(numbers))) + r")(?!\d)")
+    if isinstance(value, dict):
+        return {k: scrub_own_tags(v, numbers) for k, v in value.items()}
+    if isinstance(value, list):
+        return [scrub_own_tags(v, numbers) for v in value if not (isinstance(v, str) and hit.search(v))]
+    if isinstance(value, str) and hit.search(value):
+        return " ".join(s for s in re.split(r"(?<=[.!?])\s+", value) if not hit.search(s))
+    return value
+
+
 def analyze(photos: list[Photo], cfg: Config, llm: LLM, search=None, context: str = "",
-            out_dir: Path | None = None, log: Log = lambda msg: None) -> dict:
-    """Analyse complète d'un objet à partir de ses photos. `search=None` saute la recherche web."""
+            out_dir: Path | None = None, log: Log = lambda msg: None,
+            own_tags: set[str] | None = None) -> dict:
+    """Analyse complète d'un objet à partir de ses photos. `search=None` saute la recherche web.
+
+    `own_tags` : numéros des étiquettes d'inventaire collées par le propriétaire (champ qr_code de
+    l'inventaire, anciennes étiquettes). Leurs QR ne se décodent pas toujours : on reconnaît aussi
+    les zones dont la lecture ne contient que ces numéros.
+    """
     if not photos:
         raise ValueError("aucune photo à analyser")
     if out_dir:
@@ -168,10 +328,12 @@ def analyze(photos: list[Photo], cfg: Config, llm: LLM, search=None, context: st
                 if is_own_tag(code, cfg.own_tag_prefix):
                     code["own_tag"] = True
         skips = [[c["center"] for c in photo_codes if c.get("own_tag")] for photo_codes in codes]
+        numbers = set(own_tags or ()) | {n for pc in codes for c in pc if c.get("own_tag") for n in own_tag_numbers(c["text"])}
         detections = list(pool.map(lambda i: detect(llm, cfg, overviews[i], i, skips[i]), range(len(photos))))
 
         report_photos: list[dict] = []
         jobs: list[tuple[dict, Region, Image.Image, str]] = []
+        second_jobs: list[tuple[dict, Region, Image.Image, str]] = []
         for i, (photo, (guess, regions, origin)) in enumerate(zip(photos, detections)):
             log(f"  {photo.name} : {len(regions)} zone(s) [{origin}]" + (f" — {guess}" if guess else ""))
             entry = {
@@ -180,11 +342,7 @@ def analyze(photos: list[Photo], cfg: Config, llm: LLM, search=None, context: st
             }
             for region in regions:
                 # le recadrage part de l'original, pas de la vue d'ensemble réduite
-                crop = crop_region(photo.image, region.box, cfg.padding)
-                if region.rotation % 360:
-                    # texte de travers sur la photo : le modèle le lit bien mieux à l'endroit
-                    crop = crop.rotate(region.rotation, expand=True, fillcolor="white")
-                crop = prepare_crop(crop, cfg.crop_min_side, cfg.crop_max_side, cfg.enhance and region.is_text)
+                crop = _make_crop(photo.image, region, cfg, cfg.padding, cfg.crop_min_side)
                 item = {"id": region.id, "label": region.label, "kind": region.kind,
                         "box": [round(v, 4) for v in region.box], "rotation": region.rotation}
                 if out_dir:
@@ -192,26 +350,47 @@ def analyze(photos: list[Photo], cfg: Config, llm: LLM, search=None, context: st
                     crop.save(out_dir / item["crop_file"], quality=92)
                 entry["regions"].append(item)
                 jobs.append((item, region, crop, guess))
+                if cfg.double_read and region.is_text:
+                    # 2e lecture indépendante : marge réduite de moitié et agrandissement différent,
+                    # donc une autre grille de pixels — une erreur de caractère se reproduit rarement
+                    crop2 = _make_crop(photo.image, region, cfg, cfg.padding / 2, round(cfg.crop_min_side * 1.5))
+                    second_jobs.append((item, region, crop2, guess))
             if out_dir:
                 annotate(overviews[i], regions, cfg.padding).save(out_dir / "annotated" / f"photo{i + 1}.jpg", quality=88)
             report_photos.append(entry)
 
         # Passe 2 — lecture rapprochée de chaque recadrage
         if jobs:
-            log(f"Lecture rapprochée de {len(jobs)} zone(s)…")
-        findings = pool.map(lambda job: read_region(llm, cfg, job[2], job[1], job[3]), jobs)
+            log(f"Lecture rapprochée de {len(jobs)} zone(s)" + (f" (+ {len(second_jobs)} relecture(s))…" if second_jobs else "…"))
+        all_findings = list(pool.map(lambda job: read_region(llm, cfg, job[2], job[1], job[3]), jobs + second_jobs))
+        findings, second = all_findings[:len(jobs)], all_findings[len(jobs):]
+        for (item, _, _, _), finding2 in zip(second_jobs, second):
+            item["second_finding"] = finding2
         for (item, region, _, _), finding in zip(jobs, findings):
             item["finding"] = finding
+            if "second_finding" in item and "error" not in finding and "error" not in item["second_finding"]:
+                item["comparison"] = consensus.compare(_text_lines(finding), _text_lines(item["second_finding"]))
+            if numbers and _only_own_tags(finding, numbers):
+                item["own_tag"] = True  # étiquette d'inventaire dont le QR n'a pas été décodé
             status = finding.get("error") or f"{len(finding.get('text') or [])} ligne(s) de texte"
-            log(f"  {region.id} {region.label} : {status}")
+            log(f"  {region.id} {region.label} : {status}" + (" — étiquette d'inventaire, ignorée" if item.get("own_tag") else ""))
     finally:
         pool.shutdown()
 
     # Passe 3 — fiche de l'objet
     log("Rédaction de la fiche…")
-    record = _synthesize(llm, cfg, overviews, report_photos, context)
-    record["read_identifiers"] = read_identifiers(report_photos)
-    result: dict = {"photos": report_photos, "record": record, "research": None, "web_results": []}
+    doubts = collect_doubts(report_photos)
+    for d in doubts:
+        log(f"  doute : {' / '.join(d['variants'])} ({d['region']})" + (f" → {d['resolved']} (code-barres)" if d["resolved"] else ""))
+    record = scrub_own_tags(_synthesize(llm, cfg, overviews, report_photos, context, numbers, doubts), numbers)
+    record["read_identifiers"] = _mark_doubts(
+        [i for i in read_identifiers(report_photos) if i["value"] not in numbers], doubts)
+    record = _apply_doubts(record, doubts)
+    record, fixes = anchor_to_readings(record, report_photos, doubts)
+    for f in fixes:
+        log(f"  la fiche disait {f['written']}, la lecture dit {f['read']} : lecture gardée")
+    result: dict = {"photos": report_photos, "record": record, "research": None, "web_results": [],
+                    "synthesis_fixes": fixes}
 
     # Passe 4 — enrichissement web
     queries = record.get("search_queries") or []
@@ -230,15 +409,33 @@ def analyze(photos: list[Photo], cfg: Config, llm: LLM, search=None, context: st
     return result
 
 
-def _synthesize(llm: LLM, cfg: Config, overviews: list[Image.Image], report_photos: list[dict], context: str) -> dict:
+def _synthesize(llm: LLM, cfg: Config, overviews: list[Image.Image], report_photos: list[dict], context: str,
+                own_numbers: set[str] = frozenset(), doubts: list[dict] = ()) -> dict:
     close_ups = [
         {"photo": p["name"], "region": r["label"], "kind": r["kind"], **r.get("finding", {})}
-        for p in report_photos for r in p["regions"] if "error" not in r.get("finding", {})
+        for p in report_photos for r in p["regions"]
+        if "error" not in r.get("finding", {}) and not r.get("own_tag")
     ]
     codes = [{"format": c["format"], "text": c["text"]} for p in report_photos for c in p["codes"] if not c.get("own_tag")]
     parts = [f"Close-up findings:\n{json.dumps(close_ups, ensure_ascii=False, indent=1)}"]
     if codes:
         parts.append(f"Machine-decoded codes:\n{json.dumps(codes, ensure_ascii=False)}")
+    resolved = [d for d in doubts if d["resolved"]]
+    open_doubts = [d for d in doubts if not d["resolved"]]
+    if resolved:
+        parts.append("Identifiers settled by a decoded barcode (exact, use this spelling): "
+                     + "; ".join(f"{d['resolved']} (not {' / '.join(v for v in d['variants'] if v != d['resolved'])})"
+                                 for d in resolved))
+    if open_doubts:
+        parts.append("Two independent close-up readings DISAGREE on these identifiers (character-level doubt): "
+                     + "; ".join(" vs ".join(d["variants"]) for d in open_doubts)
+                     + ". Do not pick one silently: write both variants (e.g. \"BTY-M491 or BY-M491\") wherever "
+                       "you use the identifier, and mention the doubt in \"uncertainties\".")
+    if own_numbers:
+        # les vues d'ensemble montrent encore ces étiquettes : sans consigne, la synthèse les décrit
+        parts.append("Owner's own inventory stickers (white label, number + QR code) visible on the photos: "
+                     f"{', '.join(sorted(own_numbers))}. They were added by the owner and are NOT product "
+                     "identifiers: do not report them anywhere in the record, not even in the description.")
     if context.strip():
         parts.append(f"Existing inventory notes (may be wrong or outdated):\n{context.strip()}")
     parts.append("Write the inventory record of this object.")

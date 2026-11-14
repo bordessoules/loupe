@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 from pathlib import Path
 
@@ -10,7 +11,7 @@ from .config import load_config
 from .imaging import annotate, fit, load_image
 from .inventory import IMAGE_EXTENSIONS, Inventory, InventoryError, item_context
 from .llm import LLM, LLMError
-from .pipeline import Photo, analyze, dedupe_photos, detect
+from .pipeline import Photo, analyze, dedupe_photos, detect, own_tag_numbers
 from .report import render_markdown
 from .research import make_search
 
@@ -65,7 +66,11 @@ def cmd_item(args) -> int:
     if len(photos) < len(files):
         _log(f"  {len(files) - len(photos)} photo(s) en double ignorée(s)")
     out_dir = Path(args.out or Path("out") / f"item-{item['id']}")
-    result = analyze(photos, cfg, LLM(cfg), _search(cfg, args.web), item_context(item), out_dir, _log)
+    # étiquettes d'inventaire de l'objet : l'actuelle (qr_code) et les anciennes citées ailleurs (« Geek17744 »)
+    own_tags = own_tag_numbers(json.dumps(item, ensure_ascii=False)) | ({str(item["qr_code"])} if item.get("qr_code") else set())
+    if own_tags:
+        _log(f"  étiquettes d'inventaire à ignorer : {', '.join(sorted(own_tags))}")
+    result = analyze(photos, cfg, LLM(cfg), _search(cfg, args.web), item_context(item), out_dir, _log, own_tags)
     print(render_markdown(result))
     if args.post_note:
         note = inventory.add_note(item["id"], render_markdown(result, with_regions=False))

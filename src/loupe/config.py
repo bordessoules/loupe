@@ -31,6 +31,7 @@ class Config:
     padding: float = 0.15
     max_regions: int = 6
     enhance: bool = True
+    double_read: bool = False  # relit chaque zone de texte sur un 2e recadrage et signale les identifiants qui divergent
     # Recherche web
     searxng_url: str = ""
     search_results: int = 5
